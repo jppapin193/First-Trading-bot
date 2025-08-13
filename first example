@@ -1,0 +1,71 @@
+//+------------------------------------------------------------------+
+//|                                               CandleBot.mq5      |
+//|            Simple bot: Buy bullish candle, Sell bearish candle   |
+//+------------------------------------------------------------------+
+#property strict
+
+input double LotSize    = 0.10;   // Lot size
+input double TakeProfit = 50;     // Take profit in points
+input double StopLoss   = 50;     // Stop loss in points
+input int    Slippage   = 10;     // Allowed slippage in points
+input int    Magic      = 123456; // Magic number for trades
+
+//+------------------------------------------------------------------+
+//| Initialization                                                   |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   Print("CandleBot initialized on ", Symbol());
+   return(INIT_SUCCEEDED);
+}
+
+//+------------------------------------------------------------------+
+//| Tick event                                                       |
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   // STEP 1: Check if there’s already an open position
+   if(PositionSelect(Symbol()))
+      return; // Exit if we already have a trade
+
+   // STEP 2: Get the last closed candle (index 1)
+   double openPrice  = iOpen(Symbol(), PERIOD_M1, 1);
+   double closePrice = iClose(Symbol(), PERIOD_M1, 1);
+
+   // STEP 3: Decide trade direction
+   if(closePrice > openPrice) // Bullish candle → BUY
+   {
+      OpenTrade(ORDER_TYPE_BUY, SymbolInfoDouble(Symbol(), SYMBOL_ASK));
+   }
+   else if(closePrice < openPrice) // Bearish candle → SELL
+   {
+      OpenTrade(ORDER_TYPE_SELL, SymbolInfoDouble(Symbol(), SYMBOL_BID));
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Function to open trades                                          |
+//+------------------------------------------------------------------+
+void OpenTrade(ENUM_ORDER_TYPE type, double price)
+{
+   MqlTradeRequest request;
+   MqlTradeResult  result;
+   ZeroMemory(request);
+
+   request.action    = TRADE_ACTION_DEAL;
+   request.symbol    = Symbol();
+   request.volume    = LotSize;
+   request.type      = type;
+   request.price     = price;
+   request.sl        = (type == ORDER_TYPE_BUY) ? price - StopLoss * _Point
+                                                : price + StopLoss * _Point;
+   request.tp        = (type == ORDER_TYPE_BUY) ? price + TakeProfit * _Point
+                                                : price - TakeProfit * _Point;
+   request.deviation = Slippage;
+   request.magic     = Magic;
+
+   if(OrderSend(request, result))
+      Print("Trade opened. Ticket: ", result.order);
+   else
+      Print("Trade failed: ", GetLastError());
+}
