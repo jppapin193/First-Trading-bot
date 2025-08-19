@@ -1,0 +1,46 @@
+//+------------------------------------------------------------------+
+//|   Supply/Demand Breakout EA (simplified example)                 |
+//+------------------------------------------------------------------+
+#property strict
+
+input int ZoneLookback = 20;   // Lookback bars to find supply/demand zones
+input double RiskPerTrade = 1.0; // Risk % per trade
+input double RR = 2.0;        // Risk:Reward ratio
+
+// Helper to get account lot size
+double Lotsize(double stoploss_pips)
+{
+   double risk_money = AccountBalance() * RiskPerTrade / 100.0;
+   double lot = risk_money / (stoploss_pips * SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE) / SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE));
+   return NormalizeDouble(lot,2);
+}
+
+void OnTick()
+{
+   // Get latest candle close
+   double close1 = iClose(_Symbol, PERIOD_M15, 1);
+   double highZone = iHigh(_Symbol, PERIOD_M15, iHighest(_Symbol, PERIOD_M15, MODE_HIGH, ZoneLookback, 1));
+   double lowZone  = iLow(_Symbol, PERIOD_M15, iLowest(_Symbol, PERIOD_M15, MODE_LOW, ZoneLookback, 1));
+
+   // --- SELL condition (supply broken, close below)
+   if(close1 < highZone)
+   {
+      double sl = highZone + (10 * _Point); // SL a bit above zone
+      double tp = close1 - ( (sl - close1) * RR );
+      double lots = Lotsize((sl - close1)/_Point);
+
+      if(PositionSelect(_Symbol)==false) // no open trades
+         OrderSend(_Symbol, OP_SELL, lots, close1, 0, sl, tp);
+   }
+
+   // --- BUY condition (demand broken, close above)
+   if(close1 > lowZone)
+   {
+      double sl = lowZone - (10 * _Point); // SL a bit below zone
+      double tp = close1 + ( (close1 - sl) * RR );
+      double lots = Lotsize((close1 - sl)/_Point);
+
+      if(PositionSelect(_Symbol)==false) // no open trades
+         OrderSend(_Symbol, OP_BUY, lots, close1, 0, sl, tp);
+   }
+}
