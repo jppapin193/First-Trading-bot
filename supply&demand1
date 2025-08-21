@@ -1,0 +1,381 @@
+//+------------------------------------------------------------------+
+//|  SD_Fakeout_Reversal_EA.mq5                                      |
+//|  Price pierces zone then closes back through it (reversal entry) |
+//|  Production-ready example (MT5)                                  |
+//+------------------------------------------------------------------+
+#property strict
+#property description "Trades when price breaks a supply/demand zone then closes back through the entire zone."
+#property version   "1.3"
+
+#include <Trade/Trade.mqh>
+CTrade trade;
+
+//============================ Inputs =================================
+input ENUM_TIMEFRAMES InpSignalTF      = PERIOD_M15;
+input int      InpLookbackBars         = 100;
+input int      InpCooldownMinutes      = 60;
+input long     InpMagic                = 650215;
+input int      InpMaxPositions         = 1;
+input bool     InpDrawZones            = true;
+input int      InpATRPeriod            = 14;
+input double   InpZoneATRMult          = 0.25;
+input int      InpZoneMinPoints        = 80;
+input int      InpSLBufferPoints       = 20;
+input int      InpEntryRetestPoints    = 0;
+input double   InpRiskPercent          = 10.0;
+input double   InpRR                   = 2.0;
+input bool     InpUseBreakeven         = true;
+input bool     InpUseTrailingATR       = false;
+input double   InpTrailATRRMult        = 1.0;
+input int      InpMaxSpreadPoints      = 30;
+input bool     InpLimitSession         = false;
+input int      InpSessionStartHour     = 7;
+input int      InpSessionEndHour       = 22;
+input bool     InpAllowLongs           = true;
+input bool     InpAllowShorts          = true;
+
+//======================== Internal state =============================
+int            atr_handle = INVALID_HANDLE;
+MqlTick        tick;
+datetime       lastSignalBarTime = 0;
+datetime       lastTradeTime = 0;
+
+//-------------------- Utility: Symbol Info ---------------------------
+double PointValuePerLot()
+{
+   double tick_value = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double tick_size  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(tick_size<=0.0) return(0.0);
+   return tick_value * (_Point / tick_size);
+}
+
+//-------------------- Fixed LotsFromRisk() --------------------------
+double LotsFromRisk(double risk_money, double stop_points)
+{
+    if(stop_points <= 0.0) return 0.0;
+
+    double value_per_lot_point = PointValuePerLot();
+    if(value_per_lot_point <= 0.0) return 0.0;
+
+    double lots = risk_money / (stop_points * value_per_lot_point);
+
+    double minlot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+    double maxlot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+    double steplot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+
+    lots = MathMax(minlot, MathMin(lots, maxlot));
+
+    // adjust lots to nearest valid step
+    lots = minlot + MathFloor((lots - minlot) / steplot) * steplot;
+
+    // determine precision from step size
+    int lot_precision = 0;
+    double tmp = steplot;
+    while(tmp < 1.0)
+    {
+        tmp *= 10.0;
+        lot_precision++;
+        if(lot_precision > 10) break; // safety
+    }
+
+    return NormalizeDouble(lots, lot_precision);
+}
+
+//-------------------- Other Utilities -------------------------------
+bool IsNewSignalBar(const MqlRates &bar1)
+{
+   if(bar1.time != lastSignalBarTime)
+   {
+      lastSignalBarTime = bar1.time;
+      return true;
+   }
+   return false;
+}
+
+bool InSession(datetime t)
+{
+   if(!InpLimitSession) return true;
+   MqlDateTime dt;
+   TimeToStruct(t, dt);
+   int H = dt.hour;
+   if(InpSessionStartHour <= InpSessionEndHour)
+      return (H >= InpSessionStartHour && H < InpSessionEndHour);
+   return (H >= InpSessionStartHour || H < InpSessionEndHour);
+}
+
+int OpenPositionsCount()
+{
+    int count = 0;
+    for(int i = 0; i < PositionsTotal(); i++)
+    {
+        ulong ticket = PositionGetTicket(i);
+        if(ticket == 0) continue;
+        if(PositionSelectByTicket(ticket))
+        {
+            if(PositionGetInteger(POSITION_MAGIC) == InpMagic &&
+               PositionGetString(POSITION_SYMBOL) == _Symbol)
+                count++;
+        }
+    }
+    return count;
+}
+
+bool SpreadOK()
+{
+   if(!SymbolInfoTick(_Symbol, tick)) return false;
+   double sp = (tick.ask - tick.bid) / _Point;
+   return (sp <= InpMaxSpreadPoints);
+}
+
+bool CooldownOK()
+{
+   if(lastTradeTime==0) return true;
+   int secs = (int)(TimeCurrent() - lastTradeTime);
+   return (secs >= InpCooldownMinutes*60);
+}
+
+//---------------------- Indicators & Data ----------------------------
+bool EnsureIndicators()
+{
+   if(atr_handle==INVALID_HANDLE)
+   {
+      atr_handle = iATR(_Symbol, InpSignalTF, InpATRPeriod);
+      if(atr_handle==INVALID_HANDLE)
+      {
+         Print("Failed to create ATR handle");
+         return false;
+      }
+   }
+   return true;
+}
+
+bool GetATR(double &atr)
+{
+   double buf[];
+   if(CopyBuffer(atr_handle, 0, 1, 1, buf) < 1)
+      return false;
+   atr = buf[0]; // most recent closed ATR bar
+   return true;
+}
+
+bool LoadRates(MqlRates &bar1, MqlRates &bar2, MqlRates &bar3, MqlRates &rates[], int needBars)
+{
+   ArraySetAsSeries(rates,true);
+   int copied = CopyRates(_Symbol, InpSignalTF, 0, needBars, rates);
+   if(copied < needBars) return false;
+   bar1 = rates[1];
+   bar2 = rates[2];
+   bar3 = rates[3];
+   return true;
+}
+
+//---------------------- Swing Helpers ---------------------------
+int IndexOfHighest(const MqlRates &rates[], int startIndex, int count)
+{
+   int idx = startIndex;
+   double hh = rates[idx].high;
+   for(int i=startIndex+1;i<startIndex+count;i++)
+      if(rates[i].high>hh){ hh=rates[i].high; idx=i; }
+   return idx;
+}
+int IndexOfLowest(const MqlRates &rates[], int startIndex, int count)
+{
+   int idx = startIndex;
+   double ll = rates[idx].low;
+   for(int i=startIndex+1;i<startIndex+count;i++)
+      if(rates[i].low<ll){ ll=rates[i].low; idx=i; }
+   return idx;
+}
+
+//---------------------- Zone Construction ---------------------------
+struct Zone { double low; double high; datetime born; string name; bool isSupply; };
+
+Zone BuildSupplyZone(const MqlRates &rates[], int lookback, double atr)
+{
+   int idx = IndexOfHighest(rates,2,MathMax(5,lookback));
+   double top = rates[idx].high;
+   double thickness = MathMax(InpZoneMinPoints*_Point, atr*InpZoneATRMult);
+   Zone z; z.high=top; z.low=top-thickness; z.born=rates[idx].time; z.isSupply=true;
+   z.name=StringFormat("SD_SUP_%s_%I64d",_Symbol,(long)z.born);
+   return z;
+}
+
+Zone BuildDemandZone(const MqlRates &rates[], int lookback, double atr)
+{
+   int idx = IndexOfLowest(rates,2,MathMax(5,lookback));
+   double bot = rates[idx].low;
+   double thickness = MathMax(InpZoneMinPoints*_Point, atr*InpZoneATRMult);
+   Zone z; z.low=bot; z.high=bot+thickness; z.born=rates[idx].time; z.isSupply=false;
+   z.name=StringFormat("SD_DEM_%s_%I64d",_Symbol,(long)z.born);
+   return z;
+}
+
+//---------------------- Draw Zones ---------------------------
+void DrawZone(const Zone &z, color c)
+{
+   if(!InpDrawZones) return;
+   datetime t0 = z.born;
+   datetime t1 = TimeCurrent()+86400*30;
+   string obj = z.name;
+
+   if(ObjectFind(0,obj)==-1)
+      ObjectCreate(0,obj,OBJ_RECTANGLE,0,t0,z.high,t1,z.low);
+
+   ObjectSetInteger(0,obj,OBJPROP_COLOR,c);
+   ObjectSetInteger(0,obj,OBJPROP_STYLE,STYLE_SOLID);
+   ObjectSetInteger(0,obj,OBJPROP_BACK,true);
+   ObjectSetInteger(0,obj,OBJPROP_WIDTH,1);
+   ObjectSetInteger(0,obj,OBJPROP_FILL,true);
+   ObjectSetInteger(0,obj,OBJPROP_ZORDER,0);
+}
+
+//---------------------- Entry Conditions ----------------------------
+bool PassedRetestRequirement(bool isBuy,const Zone &z)
+{
+   if(InpEntryRetestPoints<=0) return true;
+   if(!SymbolInfoTick(_Symbol,tick)) return false;
+   double tolerance = InpEntryRetestPoints*_Point;
+   if(isBuy) return (MathAbs(tick.bid-z.high)<=tolerance || MathAbs(tick.bid-z.low)<=tolerance);
+   else return (MathAbs(tick.ask-z.high)<=tolerance || MathAbs(tick.ask-z.low)<=tolerance);
+}
+
+struct Signal { bool buy; bool sell; Zone zBuy; Zone zSell; };
+
+Signal MakeSignal(const MqlRates &bar1,const MqlRates &rates[],const Zone &sup,const Zone &dem)
+{
+   Signal s; s.buy=false; s.sell=false; s.zBuy=dem; s.zSell=sup;
+   if(InpAllowShorts && bar1.high>sup.high && bar1.close<sup.low) s.sell=true;
+   if(InpAllowLongs && bar1.low<dem.low && bar1.close>dem.high) s.buy=true;
+   return s;
+}
+
+//---------------------- Order Placement ----------------------------
+bool PlaceSell(const Zone &sup,double atr)
+{
+   if(!SymbolInfoTick(_Symbol,tick)) return false;
+   double price=tick.bid;
+   double sl = sup.high + InpSLBufferPoints*_Point;
+   double stop_points=(sl-price)/_Point;
+   if(stop_points<=0) return false;
+   double risk_money = AccountInfoDouble(ACCOUNT_BALANCE)*InpRiskPercent/100.0;
+   double lots = LotsFromRisk(risk_money,stop_points);
+   if(lots<=0) return false;
+   double tp = price-InpRR*(sl-price);
+   trade.SetExpertMagicNumber(InpMagic);
+   bool ok = trade.Sell(lots,_Symbol,price,sl,tp);
+   if(ok && trade.ResultRetcode()==TRADE_RETCODE_DONE){ lastTradeTime=TimeCurrent(); return true; }
+   return false;
+}
+
+bool PlaceBuy(const Zone &dem,double atr)
+{
+   if(!SymbolInfoTick(_Symbol,tick)) return false;
+   double price=tick.ask;
+   double sl = dem.low - InpSLBufferPoints*_Point;
+   double stop_points=(price-sl)/_Point;
+   if(stop_points<=0) return false;
+   double risk_money = AccountInfoDouble(ACCOUNT_BALANCE)*InpRiskPercent/100.0;
+   double lots = LotsFromRisk(risk_money,stop_points);
+   if(lots<=0) return false;
+   double tp = price+InpRR*(price-sl);
+   trade.SetExpertMagicNumber(InpMagic);
+   bool ok = trade.Buy(lots,_Symbol,price,sl,tp);
+   if(ok && trade.ResultRetcode()==TRADE_RETCODE_DONE){ lastTradeTime=TimeCurrent(); return true; }
+   return false;
+}
+
+//---------------------- Position Management ----------------------------
+void ManagePositions(double atr)
+{
+    for(int i=PositionsTotal()-1;i>=0;i--)
+    {
+        ulong ticket = PositionGetTicket(i);
+        if(ticket==0) continue;
+        if(!PositionSelectByTicket(ticket)) continue;
+        if(PositionGetString(POSITION_SYMBOL)!=_Symbol) continue;
+        if(PositionGetInteger(POSITION_MAGIC)!=InpMagic) continue;
+
+        long type = PositionGetInteger(POSITION_TYPE);
+        double price_open = PositionGetDouble(POSITION_PRICE_OPEN);
+        double sl = PositionGetDouble(POSITION_SL);
+        double tp = PositionGetDouble(POSITION_TP);
+
+        if(!SymbolInfoTick(_Symbol,tick)) continue;
+
+        // Breakeven
+        if(InpUseBreakeven)
+        {
+            if(type==POSITION_TYPE_BUY)
+            {
+                double risk = price_open-sl;
+                if(risk>0 && (tick.bid-price_open)>=risk)
+                {
+                    double newSL = price_open;
+                    if(newSL>sl+(_Point*0.5)) trade.PositionModify(ticket,newSL,tp);
+                }
+            }
+            else if(type==POSITION_TYPE_SELL)
+            {
+                double risk = sl-price_open;
+                if(risk>0 && (price_open-tick.ask)>=risk)
+                {
+                    double newSL = price_open;
+                    if(newSL<sl-(_Point*0.5)) trade.PositionModify(ticket,newSL,tp);
+                }
+            }
+        }
+
+        // ATR Trailing
+        if(InpUseTrailingATR && atr>0)
+        {
+            double trail=atr*InpTrailATRRMult;
+            if(type==POSITION_TYPE_BUY)
+            {
+                double newSL=MathMax(sl,tick.bid-trail);
+                if(newSL>sl+_Point) trade.PositionModify(ticket,newSL,tp);
+            }
+            else if(type==POSITION_TYPE_SELL)
+            {
+                double newSL=MathMin(sl,tick.ask+trail);
+                if(newSL<sl-_Point) trade.PositionModify(ticket,newSL,tp);
+            }
+        }
+    }
+}
+
+//============================ Standard ===============================
+int OnInit(){ return EnsureIndicators()?INIT_SUCCEEDED:INIT_FAILED; }
+void OnDeinit(const int reason){}
+void OnTick()
+{
+   if(!EnsureIndicators()) return;
+   if(!SymbolInfoTick(_Symbol,tick)) return;
+   if(!SpreadOK()) return;
+   if(!InSession(TimeCurrent())) return;
+   if(!CooldownOK()) return;
+   if(OpenPositionsCount()>=InpMaxPositions) return;
+
+   const int needBars=MathMax(200,InpLookbackBars+10);
+   MqlRates bar1,bar2,bar3;
+   MqlRates rates[];
+   if(!LoadRates(bar1,bar2,bar3,rates,needBars)) return;
+
+   if(!IsNewSignalBar(bar1)){ double atr; if(GetATR(atr)) ManagePositions(atr); return; }
+
+   double atr=0; if(!GetATR(atr) || atr<=0) return;
+
+   Zone zSup=BuildSupplyZone(rates,InpLookbackBars,atr);
+   Zone zDem=BuildDemandZone(rates,InpLookbackBars,atr);
+
+   if(InpDrawZones){ DrawZone(zSup,clrTomato); DrawZone(zDem,clrDeepSkyBlue); }
+
+   Signal sig=MakeSignal(bar1,rates,zSup,zDem);
+
+   if(sig.sell && !PassedRetestRequirement(false,zSup)) sig.sell=false;
+   if(sig.buy  && !PassedRetestRequirement(true,zDem)) sig.buy=false;
+
+   if(sig.sell) PlaceSell(zSup,atr);
+   if(sig.buy)  PlaceBuy(zDem,atr);
+
+   ManagePositions(atr);
+}
